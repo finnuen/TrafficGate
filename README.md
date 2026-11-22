@@ -1,3 +1,7 @@
+Direct download latest
+
+Windows 10/11  :  https://github.com/finnuen/TrafficGate/releases/latest/download/TrafficGate.exe
+
 # TrafficGate: network speed meter and total bandwidth limiter for Windows 10
 
 **TrafficGate is a free, open-source Windows 10 tray app that shows your live upload and download speed in the taskbar and lets you cap your total internet bandwidth (upload and download together) with one setting.** It also records daily data usage. It is a single ~500 KB `.exe`: no installer, no background service, nothing else to install.
