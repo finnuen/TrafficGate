@@ -253,10 +253,11 @@ void TrafficGateApp::ToggleTaskbarVisible() {
     showTaskbar = !showTaskbar;
     SaveSettings();
     indicatorWasVisible = false; // force a redraw on the next tick
+    indicatorDirty = true;
     if (showTaskbar) {
+        // Position shows the window once it is inside the taskbar.
         PositionTaskbarWindow();
         RenderTaskbarWindow();
-        ShowWindow(hTaskbarWnd, SW_SHOWNOACTIVATE);
     } else {
         ShowWindow(hTaskbarWnd, SW_HIDE);
     }
@@ -443,10 +444,14 @@ void TrafficGateApp::UpdateNetworkStats() {
             FormatSpeedComponents(stats.currentDownBps, downNum, downUnit);
             std::wstring key = upNum + L"|" + upUnit + L"|" + downNum + L"|" + downUnit +
                                L"|" + std::to_wstring(taskbarDpi);
-            if (!indicatorWasVisible || hTaskbarWnd != lastRenderedWnd || key != lastRenderKey) {
-                RenderTaskbarWindow();
-                lastRenderKey = key;
-                lastRenderedWnd = hTaskbarWnd;
+            if (!indicatorWasVisible || indicatorDirty || hTaskbarWnd != lastRenderedWnd ||
+                key != lastRenderKey) {
+                // Record the state only if the draw really happened, so a failed
+                // render is retried on the next tick instead of leaving it blank.
+                if (RenderTaskbarWindow()) {
+                    lastRenderKey = key;
+                    lastRenderedWnd = hTaskbarWnd;
+                }
             }
         }
         indicatorWasVisible = visible;
@@ -463,6 +468,7 @@ void TrafficGateApp::CreateTaskbarWindow() {
         WS_POPUP | WS_CLIPSIBLINGS,
         0, 0, 80, 40,
         nullptr, nullptr, hInst, nullptr);
+    indicatorDirty = true; // a new window has no layered content yet
 }
 
 void TrafficGateApp::PositionTaskbarWindow() {
@@ -475,8 +481,11 @@ void TrafficGateApp::PositionTaskbarWindow() {
     HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!hTray || !IsWindowVisible(hTray)) {
         ShowWindow(hTaskbarWnd, SW_HIDE);
+        indicatorDirty = true; // redraw once the taskbar is back
+        shellVisibleSince = 0;
         return;
     }
+    if (shellVisibleSince == 0) shellVisibleSince = GetTickCount64();
 
     if (GetParent(hTaskbarWnd) != hTray) {
         // Popup -> child: switch the styles first, then reparent (per SetParent docs).
@@ -484,6 +493,8 @@ void TrafficGateApp::PositionTaskbarWindow() {
         style = (style & ~(LONG_PTR)WS_POPUP) | WS_CHILD;
         SetWindowLongPtrW(hTaskbarWnd, GWL_STYLE, style);
         SetParent(hTaskbarWnd, hTray);
+        // SetParent discards a layered window's content; it must be drawn again.
+        indicatorDirty = true;
     }
 
     RECT rcTray = { 0 };
@@ -527,6 +538,10 @@ void TrafficGateApp::PositionTaskbarWindow() {
 
     if (x < rcTray.left) x = rcTray.left;
 
+    if (width != lastTaskbarRect.right - lastTaskbarRect.left ||
+        height != lastTaskbarRect.bottom - lastTaskbarRect.top) {
+        indicatorDirty = true; // the drawn surface does not cover the new size
+    }
     lastTaskbarRect = { x, y, x + width, y + height };
 
     // Child windows are positioned in the parent's client coordinates.
@@ -536,14 +551,14 @@ void TrafficGateApp::PositionTaskbarWindow() {
                  SWP_NOACTIVATE | (showTaskbar ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
 
-void TrafficGateApp::RenderTaskbarWindow() {
-    if (!hTaskbarWnd || !showTaskbar || !IsWindow(hTaskbarWnd)) return;
+bool TrafficGateApp::RenderTaskbarWindow() {
+    if (!hTaskbarWnd || !showTaskbar || !IsWindow(hTaskbarWnd)) return false;
 
     RECT rc = { 0 };
     GetWindowRect(hTaskbarWnd, &rc);
     int width = rc.right - rc.left;
     int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) return false;
 
     HDC hdcScreen = GetDC(nullptr);
     HDC hdcMem = CreateCompatibleDC(hdcScreen);
@@ -637,12 +652,14 @@ void TrafficGateApp::RenderTaskbarWindow() {
     SIZE wndSize = { width, height };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
 
-    UpdateLayeredWindow(hTaskbarWnd, hdcScreen, nullptr, &wndSize, hdcMem, &ptSrc, 0, &bf, ULW_ALPHA);
+    BOOL drawn = UpdateLayeredWindow(hTaskbarWnd, hdcScreen, nullptr, &wndSize, hdcMem, &ptSrc, 0, &bf, ULW_ALPHA);
 
     SelectObject(hdcMem, hOldBmp);
     DeleteObject(hBmp);
     DeleteDC(hdcMem);
     ReleaseDC(nullptr, hdcScreen);
+    if (drawn) indicatorDirty = false;
+    return drawn != FALSE;
 }
 
 void TrafficGateApp::ShowContextMenu(POINT pt) {
@@ -699,7 +716,7 @@ void TrafficGateApp::Restart() {
     wchar_t cmdLine[MAX_PATH * 2 + 256];
     swprintf_s(cmdLine,
         L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "
-        L"\"Stop-Process -Id %lu -Force -ErrorAction SilentlyContinue; Wait-Process -Id %lu -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; Start-Process -FilePath '%s'\"",
+        L"\"Stop-Process -Id %lu -Force -ErrorAction SilentlyContinue; Wait-Process -Id %lu -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; Start-Process -FilePath '%s' -ArgumentList '--boot-restart-done'\"",
         pid, pid, exePath);
 
     STARTUPINFOW si = { sizeof(si) };
@@ -707,10 +724,11 @@ void TrafficGateApp::Restart() {
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = { 0 };
 
-    if (CreateProcessW(nullptr, cmdLine, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    if (!CreateProcessW(nullptr, cmdLine, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return; // keep running rather than exiting with nothing to replace us
     }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
 
     TerminateProcess(GetCurrentProcess(), 0);
 }
@@ -1225,6 +1243,13 @@ LRESULT CALLBACK TrafficGateApp::DaemonWndProc(HWND hWnd, UINT msg, WPARAM wPara
             } else if (wParam == IDT_TIMER_WATCH) {
                 if (app.showTaskbar) {
                     app.PositionTaskbarWindow();
+                    // Logon recovery (see Initialize): restart once the taskbar
+                    // has been up long enough to be past its own startup.
+                    if (app.bootRecoveryPending && app.shellVisibleSince != 0 &&
+                        GetTickCount64() - app.shellVisibleSince >= 30000) {
+                        app.bootRecoveryPending = false;
+                        app.Restart();
+                    }
                 }
             }
             return 0;
@@ -1300,6 +1325,13 @@ LRESULT CALLBACK TrafficGateApp::TaskbarWndProc(HWND hWnd, UINT msg, WPARAM wPar
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_NCDESTROY:
+            // The window dies with the taskbar (Explorer restart). Clearing the
+            // handle makes the watchdog create a new one instead of trusting a
+            // stale value that another window may reuse.
+            app.hTaskbarWnd = nullptr;
+            app.lastRenderedWnd = nullptr;
+            break;
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
@@ -1394,15 +1426,26 @@ bool TrafficGateApp::Initialize(HINSTANCE hInstance) {
     ApplySpeedLimit();
 
     if (showTaskbar) {
+        // Position shows the window once it is inside the taskbar; when the
+        // taskbar is not up yet the window stays hidden and the watchdog retries.
         PositionTaskbarWindow();
         RenderTaskbarWindow();
-        ShowWindow(hTaskbarWnd, SW_SHOWNOACTIVATE);
     }
 
     // Poll every 1 second for network stats
     SetTimer(hDaemonWnd, IDT_TIMER_POLL, 500, nullptr);
     // Watchdog every 250ms for taskbar position & Z-order
     SetTimer(hDaemonWnd, IDT_TIMER_WATCH, 250, nullptr);
+
+    // A logon start can beat the shell to it (the task runs at logon), which can
+    // leave the indicator invisible until the app is restarted. Once per boot,
+    // restart it after the taskbar has been up for a while - the same as the tray
+    // menu's Restart. The marker in the command line keeps the new instance from
+    // doing it again, and a manual start shortly after boot gets one restart too.
+    if (showTaskbar && GetTickCount64() < 5 * 60 * 1000 &&
+        !wcsstr(GetCommandLineW(), L"--boot-restart-done")) {
+        bootRecoveryPending = true;
+    }
 
     return true;
 }

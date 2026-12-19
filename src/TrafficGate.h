@@ -35,8 +35,8 @@
 
 // Version definition
 #define APP_NAME            L"TrafficGate"
-#define APP_VERSION         L"1.16"
-#define APP_VERSION_STR     "1.16"
+#define APP_VERSION         L"1.18"
+#define APP_VERSION_STR     "1.18"
 #define APP_MUTEX_NAME      L"Global\\TrafficGate_SingleInstance_Mutex"
 #define APP_WNDCLASS_DAEMON L"TrafficGate_DaemonWnd"
 #define APP_WNDCLASS_TASKBAR L"TrafficGate_TaskbarWnd"
@@ -100,7 +100,7 @@ public:
     // UI & Windows
     void CreateTaskbarWindow();
     void PositionTaskbarWindow();
-    void RenderTaskbarWindow();
+    bool RenderTaskbarWindow();
     void ShowContextMenu(POINT pt);
     void OpenCustomLimitDialog();
     void OpenUsageHistoryDialog();
@@ -149,6 +149,12 @@ private:
     std::wstring lastRenderKey;
     HWND lastRenderedWnd = nullptr;
     bool indicatorWasVisible = false;
+    // Set when the layered content may be gone (window created, reparented,
+    // resized or hidden) and has to be drawn again even if the text is unchanged.
+    bool indicatorDirty = true;
+    // Logon recovery: see Initialize.
+    ULONGLONG shellVisibleSince = 0;
+    bool bootRecoveryPending = false;
 
     TrafficShaper shaper;
     bool startupEnabled = false;
