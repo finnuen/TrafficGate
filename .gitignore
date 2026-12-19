@@ -4,3 +4,5 @@ dist/
 *.res
 *.exe
 settings.ini
+RELEASENOTE.md
+.env
